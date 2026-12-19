@@ -2,7 +2,7 @@
 
 A small online 1v1 wrestling game I built to play with a friend from our phones. No download, no account, no server of mine running anywhere. One player creates a room, gets a 5 letter code, and the other player joins with that code. You can also just practice against the AI if nobody is around.
 
-Everything is in one file, `index.html`. It uses Three.js for the 3D ring and PeerJS for the connection. The host player's browser runs the match simulation and streams the state to the guest about 20 times a second, and the guest sends back their inputs. That is the whole architecture, which is why it can live on plain static hosting like GitHub Pages for free.
+Everything is in one file, `index.html`. It uses Three.js for the 3D ring and MQTT.js for the connection. The host player's browser runs the match simulation and streams the state to the guest about 20 times a second, and the guest sends back their inputs. Those messages relay through a free public MQTT broker over secure WebSockets, so there is no account and no server of mine to run. That is the whole architecture, which is why it can live on plain static hosting like GitHub Pages for free.
 
 ## How to play
 
@@ -20,10 +20,12 @@ Keyboard: WASD or arrow keys to move, J to punch, K to throw, L to block (hold i
 
 ## Honest limitations
 
-This is peer to peer over WebRTC, with a free public broker only helping the two browsers find each other. On most home Wi-Fi and mobile data it connects fine, but some strict networks (office or college Wi-Fi, certain NAT setups) can block direct connections, and there is no relay server to fall back on because that would cost money. If a room will not connect, try switching one phone to mobile data. Practice mode against the AI works regardless, since it needs no connection at all.
+Multiplayer messages relay through a free public MQTT broker (the game tries two of them, EMQX and HiveMQ, and the host listens on both so the guest can use whichever works). A relay is used on purpose: direct peer to peer connections often fail between two phones on mobile data because of carrier NAT, while a relay works almost everywhere. Only your wrestler name and the game state pass through the broker, nothing else. Anyone who knows your room code could in principle join or watch that room, so treat the code like an invite and only share it with your opponent.
+
+Public brokers come with no uptime guarantee. Occasionally a match may fail to connect, or a broker may drop mid match. If joining fails, the game says so within about 20 seconds instead of spinning forever, and simply trying again usually works. Switching one phone between Wi-Fi and mobile data can also help. Practice mode against the AI always works, since it needs no broker at all.
 
 The guest also sees the match through state snapshots, so on a laggy connection their view can feel a fraction of a second behind. The host always has the true state of the match.
 
 ## Running it
 
-Open `index.html` in any modern browser, or drop the folder on GitHub Pages or any static host. It needs internet access for the Three.js and PeerJS libraries from CDN, and for the peer to peer connection itself.
+Open `index.html` in any modern browser, or drop the folder on GitHub Pages or any static host. It needs internet access for the Three.js and MQTT.js libraries from CDN, and for the connection to the public MQTT relay. Practice mode only needs the libraries to load once.

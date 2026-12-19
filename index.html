@@ -188,13 +188,15 @@
   </div>
 </div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mqtt/5.10.1/mqtt.min.js"></script>
 <script>
 'use strict';
 /* ============================================================
    Ring Rivals 3D: a tiny online 1v1 wrestling game.
    The host player's browser runs the simulation below and
-   streams snapshots to the guest over WebRTC (PeerJS).
+   streams snapshots to the guest through a free public MQTT
+   relay over secure WebSockets (works through mobile NAT,
+   where direct peer to peer connections often fail).
    Practice mode runs the exact same simulation against an AI.
    ============================================================ */
 
@@ -525,7 +527,7 @@ var match = null;              // sim state (host and AI modes)
 var ai = makeAI();
 var localIdx = 0;              // which fighter is "me" (guest is 1)
 var myName = 'Player 1', oppName = 'Player 2';
-var peer = null, conn = null, roomCode = '';
+var roomCode = '';
 var remoteInput = { mx: 0, mz: 0, block: false };
 var remoteActs = [];
 var localActs = [];
@@ -767,7 +769,7 @@ var touchBlock = false;
 function queueAction(act) {
   ensureAudio();
   if (mode === 'guest') {
-    if (conn && conn.open) conn.send({ type: 'act', act: act });
+    sendNet({ type: 'act', act: act });
   } else if (mode === 'host' || mode === 'ai') {
     localActs.push(act);
   }
@@ -971,9 +973,9 @@ function startLocalMatch() { // AI practice and host both simulate locally
 }
 
 function quitToLobby(message, isErr) {
-  if (conn) { try { conn.send({ type: 'bye' }); } catch (e) {} try { conn.close(); } catch (e) {} conn = null; }
-  if (peer) { try { peer.destroy(); } catch (e) {} peer = null; }
+  cleanupNet(true);
   mode = 'lobby'; match = null; snapBuffer = []; roomCode = '';
+  guestSid = ''; hostSid = ''; guestStarted = false;
   $('roomBox').style.display = 'none';
   $('createBtn').disabled = false; $('joinBtn').disabled = false; $('practiceBtn').disabled = false;
   hideMatchUI();
@@ -987,25 +989,39 @@ $('rematchBtn').addEventListener('click', function () {
   if (mode === 'ai') { startLocalMatch(); }
   else if (mode === 'host') {
     startLocalMatch();
-    if (conn && conn.open) conn.send({ type: 'rematch' });
+    sendNet({ type: 'rematch' });
   } else if (mode === 'guest') {
-    if (conn && conn.open) {
-      conn.send({ type: 'rematchReq' });
+    if (sendNet({ type: 'rematchReq' })) {
       $('endStatus').textContent = 'Rematch request sent. Waiting for the host...';
       $('rematchBtn').disabled = true;
+    } else {
+      $('endStatus').textContent = 'Connection hiccup. Tap Ask for Rematch again in a second.';
     }
   }
 });
-// ---------------- Networking (PeerJS / WebRTC, no server of ours) ----------------
-var PEER_PREFIX = 'ringrivals-';
-var PEER_OPTS = {
-  config: {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' }
-    ]
-  }
-};
+// ---------------- Networking (MQTT relay, no server of ours) ----------------
+// Messages travel through a free public MQTT broker over secure WebSockets.
+// Unlike direct peer to peer, a relay works through mobile carrier NAT.
+// The host connects to BOTH brokers and listens on both, so the guest can
+// use whichever one works on their network. The guest tries the first
+// broker, then falls back to the second. Only names and game state pass
+// through the broker. The host still runs the whole simulation.
+var BROKERS = [
+  // HiveMQ first: in testing it delivered every snapshot, while EMQX
+  // dropped about half at 20/sec. EMQX stays as the fallback relay.
+  'wss://broker.hivemq.com:8884/mqtt',
+  'wss://broker.emqx.io:8084/mqtt'
+];
+var netClients = [];      // [{ client, brokerIndex, ready, countedReady }]
+var netGen = 0;           // bumped on cleanup so stale callbacks do nothing
+var guestSid = '';        // guest session id (mine as guest, accepted as host)
+var hostSid = '';         // host session id (mine as host, locked as guest)
+var guestStarted = false; // guest side: start message received, match on
+var lastPeerMsgAt = 0;    // heartbeat: last valid message from the other side
+var lastStartSentAt = 0;
+var helloTimer = null, joinTimer = null, attemptTimer = null;
+var hostTimer = null, heartbeatTimer = null;
+var hostReadyCount = 0;
 
 function makeRoomCode() {
   var chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // no 0/O/1/I/L mix-ups
@@ -1013,7 +1029,14 @@ function makeRoomCode() {
   for (var i = 0; i < 5; i++) code += chars[Math.floor(Math.random() * chars.length)];
   return code;
 }
-function peerIdFor(code) { return PEER_PREFIX + code.toLowerCase(); }
+function makeSessionId() {
+  var chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  var id = '';
+  for (var i = 0; i < 14; i++) id += chars[Math.floor(Math.random() * chars.length)];
+  return id;
+}
+function topicFor(dir) { return 'ringrivals3d/' + roomCode.toLowerCase() + '/' + dir; }
+function mqttReady() { return typeof mqtt !== 'undefined' && !!mqtt.connect; }
 
 function saveName() {
   myName = cleanName($('playerName').value, 'Player 1');
@@ -1021,138 +1044,308 @@ function saveName() {
   try { localStorage.setItem('ringRivalsName', myName); } catch (e) {}
 }
 
-var createAttempts = 0;
+// Send one game message to the other player. Host publishes on every
+// connected broker (the guest only listens on one, so no duplicates);
+// guest publishes on its single broker. Returns true if it went out.
+function sendNet(msg) {
+  if (!roomCode || !netClients.length) return false;
+  msg.sid = guestSid;
+  msg.hid = hostSid;
+  var topic = topicFor(mode === 'host' ? 'h2g' : 'g2h');
+  var payload = JSON.stringify(msg);
+  var sent = false;
+  netClients.forEach(function (entry) {
+    if (entry.client.connected) {
+      try { entry.client.publish(topic, payload, { qos: 0 }); sent = true; } catch (e) {}
+    }
+  });
+  return sent;
+}
+
+function clearNetTimers() {
+  if (helloTimer) { clearInterval(helloTimer); helloTimer = null; }
+  if (joinTimer) { clearTimeout(joinTimer); joinTimer = null; }
+  if (attemptTimer) { clearTimeout(attemptTimer); attemptTimer = null; }
+  if (hostTimer) { clearTimeout(hostTimer); hostTimer = null; }
+  if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+}
+
+function endClient(entry) {
+  var i = netClients.indexOf(entry);
+  if (i !== -1) netClients.splice(i, 1);
+  try { entry.client.end(true); } catch (e) {}
+}
+
+// Tear down all broker connections and timers. Optionally say bye first
+// so the other side returns to the lobby straight away.
+function cleanupNet(sendBye) {
+  netGen++;
+  clearNetTimers();
+  var clients = netClients;
+  netClients = [];
+  var byeTopic = roomCode ? topicFor(mode === 'host' ? 'h2g' : 'g2h') : '';
+  var byePayload = JSON.stringify({ type: 'bye', sid: guestSid, hid: hostSid });
+  clients.forEach(function (entry) {
+    var c = entry.client;
+    var finished = false;
+    function finish() {
+      if (finished) return;
+      finished = true;
+      try { c.end(true); } catch (e) {}
+    }
+    if (sendBye && byeTopic && c.connected) {
+      try {
+        c.publish(byeTopic, byePayload, { qos: 0 }, finish);
+        setTimeout(finish, 400); // do not hang around if the callback never fires
+      } catch (e) { finish(); }
+    } else {
+      finish();
+    }
+  });
+}
+
+// Snapshots are the host heartbeat, guest inputs are the guest heartbeat.
+// Five silent seconds during a match means the other side is gone.
+function startHeartbeat() {
+  if (heartbeatTimer) return;
+  heartbeatTimer = setInterval(function () {
+    var inMatch = (mode === 'host' && match && guestSid) || (mode === 'guest' && guestStarted);
+    if (inMatch && Date.now() - lastPeerMsgAt > 5000) {
+      quitToLobby('Your opponent disconnected. You are back in the lobby.', true);
+    }
+  }, 1000);
+}
+
+function sendStart() {
+  lastStartSentAt = Date.now();
+  sendNet({ type: 'start', hostName: myName, guestName: oppName });
+}
+
+function handleNetMessage(msg) {
+  if (!msg || !msg.type) return;
+  if (mode === 'host') {
+    if (msg.type === 'hello') {
+      if (typeof msg.sid !== 'string' || !msg.sid) return;
+      if (guestSid && msg.sid !== guestSid) return; // one guest only, it is 1v1
+      lastPeerMsgAt = Date.now();
+      if (!guestSid) {
+        guestSid = msg.sid;
+        oppName = cleanName(msg.name, 'Challenger');
+        startLocalMatch();
+        startHeartbeat();
+        sendStart();
+      } else if (Date.now() - lastStartSentAt >= 900) {
+        // Duplicate hello from our guest: the first start may have been
+        // lost, so send it again. The guest ignores it if already playing.
+        sendStart();
+      }
+      return;
+    }
+    // A bye from our guest counts even if they never received start
+    // (so they do not know hostSid yet). The heartbeat is the backstop.
+    if (msg.type === 'bye' && guestSid && msg.sid === guestSid) {
+      quitToLobby(oppName + ' left the match.', true);
+      return;
+    }
+    // Everything else must come from the accepted guest session.
+    if (!guestSid || msg.sid !== guestSid || msg.hid !== hostSid) return;
+    lastPeerMsgAt = Date.now();
+    if (msg.type === 'input') {
+      remoteInput = { mx: +msg.mx || 0, mz: +msg.mz || 0, block: !!msg.block };
+    } else if (msg.type === 'act') {
+      if (['punch', 'throw', 'finisher', 'pin', 'blockTap'].indexOf(msg.act) !== -1) {
+        remoteActs.push(msg.act);
+      }
+    } else if (msg.type === 'rematchReq') {
+      if (endShown) $('endStatus').textContent = oppName + ' wants a rematch. Hit Rematch when ready.';
+    } else if (msg.type === 'bye') {
+      quitToLobby(oppName + ' left the match.', true);
+    }
+  } else if (mode === 'guest') {
+    if (msg.sid !== guestSid) return; // not addressed to my session
+    if (msg.type === 'start') {
+      if (guestStarted) {
+        if (msg.hid === hostSid) lastPeerMsgAt = Date.now();
+        return;
+      }
+      hostSid = typeof msg.hid === 'string' ? msg.hid : '';
+      guestStarted = true;
+      if (helloTimer) { clearInterval(helloTimer); helloTimer = null; }
+      if (joinTimer) { clearTimeout(joinTimer); joinTimer = null; }
+      if (attemptTimer) { clearTimeout(attemptTimer); attemptTimer = null; }
+      oppName = cleanName(msg.hostName, 'Host');
+      snapBuffer = []; endShown = false;
+      lastPeerMsgAt = Date.now();
+      setStatus('Connected. Starting the match...');
+      showMatchUI(oppName, myName);
+      startHeartbeat();
+      return;
+    }
+    if (msg.type === 'bye' && (!guestStarted || msg.hid === hostSid)) {
+      quitToLobby('The host left the match.', true);
+      return;
+    }
+    if (!guestStarted || msg.hid !== hostSid) return; // only my host
+    lastPeerMsgAt = Date.now();
+    if (msg.type === 'snap') {
+      if (!msg.s || !msg.s.f) return;
+      if (endShown && !msg.s.over) {
+        // The rematch message was lost, but fresh match snapshots prove
+        // the rematch already began. Drop the end screen and play on.
+        endShown = false; endDelay = -1;
+        $('endOverlay').style.display = 'none';
+        bell();
+      }
+      snapBuffer.push({ at: performance.now(), snap: msg.s });
+      if (snapBuffer.length > 12) snapBuffer.shift();
+      (msg.s.ev || []).forEach(playEvent);
+      if (msg.s.banner) { guestBanner = msg.s.banner; guestBannerUntil = performance.now() + 1600; }
+    } else if (msg.type === 'rematch') {
+      snapBuffer = []; endShown = false; endDelay = -1;
+      $('endOverlay').style.display = 'none';
+      bell();
+    } else if (msg.type === 'bye') {
+      quitToLobby('The host left the match.', true);
+    }
+  }
+}
+
+// Connect to one broker and subscribe to the incoming topic.
+// onReady(entry, err) fires once the subscription is live (or failed).
+function connectBroker(brokerIndex, gen, onReady) {
+  var client = mqtt.connect(BROKERS[brokerIndex], {
+    clientId: 'ringrivals-' + makeSessionId(),
+    clean: true,
+    connectTimeout: 15000, // slow handshakes happen; our own timers govern the UI
+    reconnectPeriod: 2000, // ride out brief drops mid match
+    keepalive: 30
+  });
+  var entry = { client: client, brokerIndex: brokerIndex, ready: false, countedReady: false };
+  netClients.push(entry);
+  client.on('connect', function () {
+    if (gen !== netGen) return;
+    var inTopic = topicFor(mode === 'host' ? 'g2h' : 'h2g');
+    client.subscribe(inTopic, { qos: 0 }, function (err) {
+      if (gen !== netGen) return;
+      entry.ready = !err;
+      if (onReady) onReady(entry, err || null);
+    });
+  });
+  client.on('message', function (topic, payload) {
+    if (gen !== netGen) return;
+    var msg = null;
+    try { msg = JSON.parse(payload.toString()); } catch (e) { return; }
+    handleNetMessage(msg);
+  });
+  client.on('error', function () {
+    // Not fatal on its own: mqtt.js keeps retrying, and the create/join
+    // timers decide when to give up and tell the player clearly.
+  });
+  return entry;
+}
+
 function createRoom() {
   ensureAudio(); saveName();
-  if (typeof Peer === 'undefined') {
+  if (!mqttReady()) {
     setStatus('Multiplayer library failed to load. Check your internet and refresh.', true);
     return;
   }
-  createAttempts++;
+  cleanupNet(false);
+  var gen = netGen;
   roomCode = makeRoomCode();
   mode = 'host'; localIdx = 0;
-  $('createBtn').disabled = true; $('joinBtn').disabled = true; $('practiceBtn').disabled = true;
-  setStatus('Creating your room...');
-  peer = new Peer(peerIdFor(roomCode), PEER_OPTS);
-
-  peer.on('open', function () {
-    $('roomCodeBig').textContent = roomCode;
-    $('roomBox').style.display = 'block';
-    setStatus('Room ready. Waiting for your friend to join with code ' + roomCode + '...');
-  });
-  peer.on('connection', function (c) {
-    if (conn) { c.close(); return; } // one guest only, it is 1v1
-    conn = c;
-    wireConnection(true);
-  });
-  peer.on('error', function (err) {
-    if (err.type === 'unavailable-id' && createAttempts < 6) {
-      // Someone else already has that code: quietly pick another one.
-      try { peer.destroy(); } catch (e) {}
-      peer = null; createRoom();
-    } else if (mode === 'host' && !match) {
-      quitToLobby('Could not create a room (' + err.type + '). Check your internet and try again.', true);
+  guestSid = ''; hostSid = makeSessionId(); guestStarted = false;
+  match = null; snapBuffer = []; hostReadyCount = 0; lastPeerMsgAt = 0;
+  $('createBtn').disabled = true; $('joinBtn').disabled = true;
+  $('practiceBtn').disabled = false; // bail out to practice any time
+  setStatus('Connecting to relay...');
+  hostTimer = setTimeout(function () {
+    if (gen !== netGen || mode !== 'host') return;
+    if (hostReadyCount === 0) {
+      quitToLobby('Could not connect to the multiplayer relay. Check your internet and try again.', true);
     }
-  });
-  peer.on('disconnected', function () {
-    if (peer && !peer.destroyed) peer.reconnect();
+  }, 12000);
+  // Listen on both brokers so the guest can use whichever works for them.
+  // The room counts as ready as soon as the first one is subscribed.
+  BROKERS.forEach(function (url, i) {
+    connectBroker(i, gen, function (entry, err) {
+      if (err || entry.countedReady) return;
+      entry.countedReady = true;
+      hostReadyCount++;
+      if (hostReadyCount === 1 && mode === 'host' && !match) {
+        $('roomCodeBig').textContent = roomCode;
+        $('roomBox').style.display = 'block';
+        setStatus('Room ready. Waiting for your friend to join with code ' + roomCode + '...');
+      }
+    });
   });
 }
+
 function joinRoom() {
   ensureAudio(); saveName();
   var code = ($('joinCode').value || '').trim().toUpperCase();
   if (code.length !== 5) { setStatus('Enter the 5 letter room code your friend sent you.', true); return; }
-  if (typeof Peer === 'undefined') {
+  if (!mqttReady()) {
     setStatus('Multiplayer library failed to load. Check your internet and refresh.', true);
     return;
   }
+  cleanupNet(false);
+  var gen = netGen;
   roomCode = code; mode = 'guest'; localIdx = 1;
-  $('createBtn').disabled = true; $('joinBtn').disabled = true; $('practiceBtn').disabled = true;
-  setStatus('Connecting to room ' + code + '...');
-  peer = new Peer(undefined, PEER_OPTS);
-  var joinTimer = setTimeout(function () {
-    if (mode === 'guest' && !conn) {
-      quitToLobby('Could not reach room ' + code + '. Double check the code, and make sure your friend still has the room open. Some strict Wi-Fi networks also block direct connections.', true);
-    }
-  }, 15000);
-
-  peer.on('open', function () {
-    conn = peer.connect(peerIdFor(code), { reliable: true });
-    wireConnection(false, joinTimer);
-  });
-  peer.on('error', function (err) {
-    clearTimeout(joinTimer);
-    if (err.type === 'peer-unavailable') {
-      quitToLobby('Room ' + code + ' was not found. The code may be wrong, or your friend closed the room.', true);
-    } else if (mode === 'guest' && !snapBuffer.length) {
-      quitToLobby('Connection failed (' + err.type + '). Try again, or switch network if it keeps failing.', true);
-    }
-  });
-  peer.on('disconnected', function () {
-    if (peer && !peer.destroyed) peer.reconnect();
-  });
+  guestSid = makeSessionId(); hostSid = ''; guestStarted = false;
+  match = null; snapBuffer = []; lastPeerMsgAt = 0;
+  $('createBtn').disabled = true; $('joinBtn').disabled = true;
+  $('practiceBtn').disabled = false; // bail out to practice any time
+  // Hard stop: never sit on "Connecting..." forever.
+  joinTimer = setTimeout(function () {
+    if (gen !== netGen || mode !== 'guest' || guestStarted) return;
+    quitToLobby('Could not reach room ' + code + '. Double check the code, make sure your friend still has the room open, and try again. If it keeps failing, try another network (mobile data instead of Wi-Fi, or the other way round).', true);
+  }, 20000);
+  tryGuestBroker(0, gen);
 }
 
-function wireConnection(isHost, joinTimer) {
-  conn.on('open', function () {
-    if (joinTimer) clearTimeout(joinTimer);
-    if (!isHost) {
-      setStatus('Connected. Starting the match...');
-      conn.send({ type: 'hello', name: myName });
-    }
+function tryGuestBroker(brokerIndex, gen) {
+  if (gen !== netGen || mode !== 'guest' || guestStarted) return;
+  setStatus(brokerIndex === 0
+    ? 'Connecting to relay...'
+    : 'No answer yet. Trying the backup relay...');
+  var entry = connectBroker(brokerIndex, gen, function (e, err) {
+    if (gen !== netGen || guestStarted) return;
+    if (!err) setStatus('Connected to relay. Waiting for host in room ' + roomCode + '...');
   });
-  conn.on('data', function (msg) {
-    if (!msg || !msg.type) return;
-    if (isHost) {
-      if (msg.type === 'hello') {
-        oppName = cleanName(msg.name, 'Challenger');
-        startLocalMatch();
-        conn.send({ type: 'start', hostName: myName, guestName: oppName });
-      } else if (msg.type === 'input') {
-        remoteInput = { mx: +msg.mx || 0, mz: +msg.mz || 0, block: !!msg.block };
-      } else if (msg.type === 'act') {
-        if (['punch', 'throw', 'finisher', 'pin', 'blockTap'].indexOf(msg.act) !== -1) {
-          remoteActs.push(msg.act);
-        }
-      } else if (msg.type === 'rematchReq') {
-        if (endShown) $('endStatus').textContent = oppName + ' wants a rematch. Hit Rematch when ready.';
-      } else if (msg.type === 'bye') {
-        quitToLobby(oppName + ' left the match.', true);
-      }
+  // Say hello about once a second until the host answers with start, so a
+  // hello sent before the host subscription was ready is not lost.
+  if (helloTimer) clearInterval(helloTimer);
+  sendNet({ type: 'hello', name: myName });
+  helloTimer = setInterval(function () {
+    if (gen !== netGen || guestStarted) return;
+    sendNet({ type: 'hello', name: myName });
+  }, 1000);
+  // No start from the host on this broker: move to the next one, or give
+  // up with a clear message. First try gets 7s, second gets 13s,
+  // so joining always resolves one way or the other within about 20s.
+  attemptTimer = setTimeout(function () {
+    if (gen !== netGen || mode !== 'guest' || guestStarted) return;
+    if (brokerIndex + 1 < BROKERS.length) {
+      if (helloTimer) { clearInterval(helloTimer); helloTimer = null; }
+      endClient(entry);
+      tryGuestBroker(brokerIndex + 1, gen);
     } else {
-      if (msg.type === 'start') {
-        oppName = cleanName(msg.hostName, 'Host');
-        snapBuffer = []; endShown = false;
-        showMatchUI(oppName, myName);
-      } else if (msg.type === 'snap') {
-        snapBuffer.push({ at: performance.now(), snap: msg.s });
-        if (snapBuffer.length > 12) snapBuffer.shift();
-        (msg.s.ev || []).forEach(playEvent);
-        if (msg.s.banner) { guestBanner = msg.s.banner; guestBannerUntil = performance.now() + 1600; }
-      } else if (msg.type === 'rematch') {
-        snapBuffer = []; endShown = false; endDelay = -1;
-        $('endOverlay').style.display = 'none';
-        bell();
-      } else if (msg.type === 'bye') {
-        quitToLobby('The host left the match.', true);
-      }
+      quitToLobby('Could not reach room ' + roomCode + '. Double check the code, make sure your friend still has the room open, and try again. If it keeps failing, try another network (mobile data instead of Wi-Fi, or the other way round).', true);
     }
-  });
-  function onGone() {
-    if (mode === 'lobby') return;
-    if (isHost && !match) return; // guest never actually arrived
-    quitToLobby('Your opponent disconnected. You are back in the lobby.', true);
-  }
-  conn.on('close', onGone);
-  conn.on('error', onGone);
+  }, brokerIndex === 0 ? 7000 : 13000);
 }
 // ---------------- Lobby buttons ----------------
-$('createBtn').addEventListener('click', function () { createAttempts = 0; createRoom(); });
+$('createBtn').addEventListener('click', createRoom);
 $('joinBtn').addEventListener('click', joinRoom);
 $('joinCode').addEventListener('keydown', function (e) { if (e.key === 'Enter') joinRoom(); });
 $('practiceBtn').addEventListener('click', function () {
   ensureAudio(); saveName();
+  cleanupNet(true); // leave any room we were creating or joining
   mode = 'ai'; localIdx = 0; oppName = 'CPU Crusher';
+  roomCode = ''; guestSid = ''; hostSid = ''; guestStarted = false;
+  $('roomBox').style.display = 'none';
+  $('createBtn').disabled = false; $('joinBtn').disabled = false;
   startLocalMatch();
 });
 
@@ -1227,21 +1420,21 @@ function frame(now) {
     st = snapshotMatch(match); // render state shares the snapshot shape
     maybeShowEnd(st, dt);
 
-    if (mode === 'host' && conn && conn.open && now - lastSnapSent >= 50) {
+    if (mode === 'host' && guestSid && now - lastSnapSent >= 50) {
       lastSnapSent = now;
       var snap = snapshotMatch(match);
       snap.ev = hostEventQueue;
-      hostEventQueue = [];
-      // The banner is timed on the host; keep sending it while it shows.
-      conn.send({ type: 'snap', s: snap });
+      // Only drop the queued events once a snapshot actually went out.
+      if (sendNet({ type: 'snap', s: snap })) hostEventQueue = [];
     }
   } else if (mode === 'guest') {
     // Send my inputs to the host about 20 times a second.
     var inp = readLocalInput();
     var key = inp.mx.toFixed(2) + ',' + inp.mz.toFixed(2) + ',' + (inp.block ? 1 : 0);
-    if (conn && conn.open && (key !== lastInputKey || now - lastInputSent >= 150)) {
-      lastInputKey = key; lastInputSent = now;
-      conn.send({ type: 'input', mx: round2(inp.mx), mz: round2(inp.mz), block: inp.block });
+    if (guestStarted && (key !== lastInputKey || now - lastInputSent >= 150)) {
+      if (sendNet({ type: 'input', mx: round2(inp.mx), mz: round2(inp.mz), block: inp.block })) {
+        lastInputKey = key; lastInputSent = now;
+      }
     }
     st = guestRenderState(now);
     if (st) maybeShowEnd(st, dt);
